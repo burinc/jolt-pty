@@ -236,7 +236,9 @@
   it needs /usr/bin/perl and throws ex-info if that is missing."
   [pty argv]
   (let [name (:secondary-name pty)
-        wrapper (str "exec \"$@\" 0<" name " 1>" name " 2>&1")
+        ;; open the secondary once, read-write, as a login shell's fds are:
+        ;; programs like tmux write to fd 0
+        wrapper (str "exec \"$@\" 0<>" name " 1>&0 2>&0")
         args (concat (setsid-argv) ["sh" "-c" wrapper "sh"] (map str argv))
         pb (ProcessBuilder. (into-array String args))]
     (.start pb)))
