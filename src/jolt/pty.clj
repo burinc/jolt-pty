@@ -178,10 +178,12 @@
 ;; child exits. (The RFC 4254 ECHO handshake in dirge's relay exists because
 ;; its TUI owns /dev/tty in raw mode; a plain library consumer whose stdio is a
 ;; normal terminal does not need it, so it is deliberately not ported here.)
-(ffi/defcfn c-ioctl "ioctl" [:int :ulong :pointer] :int)
+;; ioctl is variadic. Apple arm64 passes variadic arguments on the stack, so a
+;; fixed-arity binding hands ioctl a garbage pointer there and it still returns 0.
+(ffi/defcfn c-ioctl "ioctl" [:int :ulong :& :pointer] :int)
 
-(def ^:const TIOCGWINSZ 0x5413)  ; Linux x86_64/aarch64
-(def ^:const TIOCSWINSZ 0x5414)
+(def ^:const TIOCGWINSZ (if macos? 0x40087468 0x5413))  ; else Linux x86_64/aarch64
+(def ^:const TIOCSWINSZ (if macos? 0x80087467 0x5414))
 
 (defn get-winsize
   "Read a tty's window size via TIOCGWINSZ. Returns {:rows :cols}, or nil if
