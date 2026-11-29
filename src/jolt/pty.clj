@@ -19,8 +19,15 @@
 (ffi/defcfn c-close "close" [:int] :int)
 (ffi/defcfn c-dup "dup" [:int] :int)
 (ffi/defcfn c-dup2 "dup2" [:int :int] :int)
-(ffi/defcfn c-read "read" [:int :pointer :size_t] :ssize_t)
-(ffi/defcfn c-write "write" [:int :pointer :size_t] :ssize_t)
+;; read and write can park for as long as the other end stays idle, so they are
+;; :blocking: a call that isn't keeps its thread active and holds off the
+;; collector, and the whole process deadlocks at the next GC (burinc/jolt#58).
+;; With :blocking a collection can run before a later (ffi/errno), so errno is
+;; captured in the call's own return path and each returns [result errno].
+(ffi/defcfn c-read "read" [:int :pointer :size_t] :ssize_t
+  {:blocking true :capture-native-error true})
+(ffi/defcfn c-write "write" [:int :pointer :size_t] :ssize_t
+  {:blocking true :capture-native-error true})
 (ffi/defcfn c-tcgetattr "tcgetattr" [:int :pointer] :int)
 (ffi/defcfn c-tcsetattr "tcsetattr" [:int :int :pointer] :int)
 (ffi/defcfn c-cfmakeraw "cfmakeraw" [:pointer] :void)
@@ -68,13 +75,16 @@
   (redirect! fd 0))
 
 (defn read-fd
-  "Read up to n bytes from fd; returns a byte-array (possibly shorter)."
+  "Read up to n bytes from fd; returns a byte-array (possibly shorter).
+  Blocks its OS thread until data arrives. The collector keeps running, but a
+  caller that needs other fibers to keep running should give readers a
+  jolt.fibers pool of their own."
   [fd n]
   (let [p (ffi/alloc n)]
     (try
-      (let [m (c-read fd p n)]
+      (let [[m errno] (c-read fd p n)]
         (when (neg? m)
-          (throw (ex-info "read failed" {:fd fd :errno (ffi/errno)})))
+          (throw (ex-info "read failed" {:fd fd :errno errno})))
         (ffi/read-array p m))
       (finally (ffi/free p)))))
 
@@ -85,9 +95,9 @@
         p (ffi/alloc n)]
     (try
       (ffi/write-array p b)
-      (let [m (c-write fd p n)]
+      (let [[m errno] (c-write fd p n)]
         (when (neg? m)
-          (throw (ex-info "write failed" {:fd fd :errno (ffi/errno)})))
+          (throw (ex-info "write failed" {:fd fd :errno errno})))
         m)
       (finally (ffi/free p)))))
 
