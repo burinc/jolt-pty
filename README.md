@@ -19,6 +19,7 @@ Nothing to compile. Run the suite:
 ```sh
 jolt run test/jolt/pty_test.clj
 jolt run test/jolt/pty_relay_test.clj
+jolt run test/jolt/pty_winsize_test.clj
 ```
 
 ## Usage
