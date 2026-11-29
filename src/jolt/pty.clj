@@ -213,6 +213,15 @@
   (let [{:keys [rows cols]} (or (get-winsize 0) {:rows 24 :cols 80})]
     (set-winsize! primary-fd rows cols)))
 
+;; macOS ships no setsid binary, so call setsid() through the system perl
+;; there. Opening the secondary afterwards makes it the controlling terminal on
+;; both platforms.
+(def ^:private setsid-argv
+  (if macos?
+    ["/usr/bin/perl" "-MPOSIX" "-e"
+     "POSIX::setsid() > 0 or die \"setsid: $!\\n\"; exec { $ARGV[0] } @ARGV or die \"exec $ARGV[0]: $!\\n\""]
+    ["setsid"]))
+
 (defn spawn-secondary!
   "Spawn argv with stdin/stdout/stderr attached to the pty secondary, as a
   session leader (setsid) so the secondary becomes its controlling terminal.
@@ -220,7 +229,7 @@
   [pty argv]
   (let [name (:secondary-name pty)
         wrapper (str "exec \"$@\" 0<" name " 1>" name " 2>&1")
-        args (concat ["setsid" "sh" "-c" wrapper "sh"] (map str argv))
+        args (concat setsid-argv ["sh" "-c" wrapper "sh"] (map str argv))
         pb (ProcessBuilder. (into-array String args))]
     (.start pb)))
 
