@@ -215,21 +215,29 @@
 
 ;; macOS ships no setsid binary, so call setsid() through the system perl
 ;; there. Opening the secondary afterwards makes it the controlling terminal on
-;; both platforms.
-(def ^:private setsid-argv
+;; both platforms. Apple has said bundled scripting runtimes may be removed, so
+;; a missing perl gets a clear error.
+(def ^:private macos-perl "/usr/bin/perl")
+
+(defn- setsid-argv []
   (if macos?
-    ["/usr/bin/perl" "-MPOSIX" "-e"
-     "POSIX::setsid() > 0 or die \"setsid: $!\\n\"; exec { $ARGV[0] } @ARGV or die \"exec $ARGV[0]: $!\\n\""]
+    (do (when-not (.canExecute (java.io.File. macos-perl))
+          (throw (ex-info (str "spawn-secondary! needs " macos-perl
+                               " on macOS to call setsid(), and it is missing")
+                          {:perl macos-perl})))
+        [macos-perl "-MPOSIX" "-e"
+         "POSIX::setsid() > 0 or die \"setsid: $!\\n\"; exec { $ARGV[0] } @ARGV or die \"exec $ARGV[0]: $!\\n\""])
     ["setsid"]))
 
 (defn spawn-secondary!
   "Spawn argv with stdin/stdout/stderr attached to the pty secondary, as a
   session leader (setsid) so the secondary becomes its controlling terminal.
-  Returns the Process. Pair with relay!."
+  Returns the Process. Pair with relay!. On macOS, which has no setsid binary,
+  it needs /usr/bin/perl and throws ex-info if that is missing."
   [pty argv]
   (let [name (:secondary-name pty)
         wrapper (str "exec \"$@\" 0<" name " 1>" name " 2>&1")
-        args (concat setsid-argv ["sh" "-c" wrapper "sh"] (map str argv))
+        args (concat (setsid-argv) ["sh" "-c" wrapper "sh"] (map str argv))
         pb (ProcessBuilder. (into-array String args))]
     (.start pb)))
 

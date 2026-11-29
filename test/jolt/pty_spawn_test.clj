@@ -16,4 +16,15 @@
           (str "controlling tty " (pr-str ctty) ", expected " (:secondary-name p)))
   (pty/close-pty! p))
 
+;; On macOS the setsid() stand-in is the system perl. Without it, spawn fails
+;; with an ex-info that says so rather than a bare IOException.
+(when (str/includes? (str/lower-case (or (System/getProperty "os.name") "")) "mac")
+  (let [p (pty/open-pty!)
+        e (with-redefs [jolt.pty/macos-perl "/nonexistent/perl"]
+            (try (pty/spawn-secondary! p ["true"]) nil (catch Exception e e)))]
+    (pty/close-pty! p)
+    (assert e "spawn-secondary! should throw when perl is missing")
+    (assert (= "/nonexistent/perl" (:perl (ex-data e))) (str "ex-data " (ex-data e)))
+    (assert (str/includes? (ex-message e) "perl") (ex-message e))))
+
 (println "jolt-pty: spawn-secondary! sets the controlling terminal OK")
