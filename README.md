@@ -1,14 +1,13 @@
 # jolt-pty — POSIX pseudo-terminal primitives
 
 POSIX pseudo-terminal primitives for [jolt](https://github.com/jolt-lang/jolt),
-bound to libc through [jolt.ffi](https://github.com/jolt-lang/jolt). This is
-the reusable PTY core of dirge's sandbox/microvm pty harness (`open_pty`, raw
-mode, termios save/restore, stdin redirect) plus the console-relay half of its
-pty relay.
+bound to libc through [jolt.ffi](https://github.com/jolt-lang/jolt): `open_pty`,
+raw mode, termios save/restore, stdin redirect, plus an interactive console
+relay that copies stdio to and from the pty.
 
 ## Requirements
 
-- [jolt](https://github.com/jolt-lang/jolt) 0.8.28+ to run the tests
+- [jolt](https://github.com/jolt-lang/jolt) 0.8.32+ to run the tests
 - A POSIX host (Linux or macOS); no external libraries — libc symbols resolve
   from the process
 
@@ -19,6 +18,8 @@ Nothing to compile. Run the suite:
 ```sh
 jolt run test/jolt/pty_test.clj
 jolt run test/jolt/pty_relay_test.clj
+jolt run test/jolt/pty_winsize_test.clj
+timeout 60 jolt run test/jolt/pty_gc_test.clj   # a hang here is the failure
 ```
 
 ## Usage
@@ -60,8 +61,8 @@ Interactive relay — copy stdio ↔ pty, applying the host terminal size:
 
 `relay!` copies bytes between the pty primary and host stdin/stdout until the
 child exits, first copying the host terminal size to the pty. The RFC 4254 §8
-ECHO=1 handshake is intentionally not ported: it exists only because dirge's
-TUI owns `/dev/tty` in raw mode, which a library consumer does not.
+ECHO=1 handshake is intentionally not ported: it exists only for interactive
+TUIs that own `/dev/tty` in raw mode, which a library consumer does not.
 
 termios snapshots are byte-arrays over a fixed 256-byte buffer — generous for
 glibc x86_64/aarch64 (60 bytes) and macOS (72 bytes). Constants are resolved
