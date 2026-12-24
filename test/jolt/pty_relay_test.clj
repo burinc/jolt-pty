@@ -20,3 +20,7 @@
   (pty/close-pty! p))
 
 (println "jolt-pty: winsize round-trip + spawn-secondary + relay + exit-status OK")
+
+;; relay! runs its copy loops in futures. Without this the process waits about
+;; a minute for the idle future threads to time out before it exits.
+(shutdown-agents)
