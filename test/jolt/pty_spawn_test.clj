@@ -16,15 +16,35 @@
           (str "controlling tty " (pr-str ctty) ", expected " (:secondary-name p)))
   (pty/close-pty! p))
 
-;; On macOS the setsid() stand-in is the system perl. Without it, spawn fails
-;; with an ex-info that says so rather than a bare IOException.
-(when (str/includes? (str/lower-case (or (System/getProperty "os.name") "")) "mac")
-  (let [p (pty/open-pty!)
-        e (with-redefs [jolt.pty/macos-perl "/nonexistent/perl"]
-            (try (pty/spawn-secondary! p ["true"]) nil (catch Exception e e)))]
-    (pty/close-pty! p)
-    (assert e "spawn-secondary! should throw when perl is missing")
-    (assert (= "/nonexistent/perl" (:perl (ex-data e))) (str "ex-data " (ex-data e)))
-    (assert (str/includes? (ex-message e) "perl") (ex-message e))))
+;; The child is a java.lang.Process on every platform. macOS builds its own over
+;; posix_spawn, so these hold it to what ProcessBuilder's answers.
+(defn- with-child [argv f]
+  (let [p (pty/open-pty!)]
+    (try (f (pty/spawn-secondary! p argv))
+         (finally (pty/close-pty! p)))))
+
+(with-child ["sh" "-c" "exit 7"]
+  (fn [child]
+    (assert (instance? java.lang.Process child) "a java.lang.Process")
+    (assert (= 7 (.waitFor child)) "exit status")
+    (assert (= 7 (.exitValue child)) "exitValue after the exit")
+    (assert (not (.isAlive child)) "not alive after the exit")
+    (assert (= 7 (.waitFor child)) "waitFor again")))
+
+(with-child ["sleep" "30"]
+  (fn [child]
+    (assert (.isAlive child) "alive while it runs")
+    (assert (pos? (.pid child)) "pid")
+    (assert (false? (.waitFor child 50 java.util.concurrent.TimeUnit/MILLISECONDS)) "waitFor times out")
+    (assert (= :running (try (.exitValue child) (catch IllegalThreadStateException _ :running)))
+            "exitValue throws while it runs")
+    (.destroy child)
+    (assert (= 143 (.waitFor child)) "destroy is SIGTERM, 128 + 15")))
+
+(with-child ["sleep" "30"]
+  (fn [child]
+    (.destroyForcibly child)
+    (assert (= 137 (.waitFor child)) "destroyForcibly is SIGKILL, 128 + 9")
+    (assert (= child (.get (.onExit child))) "onExit completes with the process")))
 
 (println "jolt-pty: spawn-secondary! sets the controlling terminal OK")
