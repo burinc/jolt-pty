@@ -142,13 +142,27 @@
       (finally (ffi/free p)))))
 
 ;; -- pty ---------------------------------------------------------------------
+;; When several threads or processes call posix_openpt at the same moment, macOS
+;; fails some of the calls with errno -6, which isn't a real errno. The next try
+;; nearly always works. Any other errno, like the one for no ptys left, is real.
+(def ^:private ^:const OPENPT-RACE-ERRNO -6)
+(def ^:private ^:const OPENPT-RETRIES 50)
+
+(defn- openpt! []
+  (loop [retries OPENPT-RETRIES]
+    (let [fd (c-posix-openpt (bit-or O-RDWR O-NOCTTY))
+          errno (when (neg? fd) (ffi/errno))]
+      (cond
+        (nil? errno) fd
+        (and (= errno OPENPT-RACE-ERRNO) (pos? retries)) (do (Thread/sleep 1)
+                                                             (recur (dec retries)))
+        :else (throw (ex-info "posix_openpt failed" {:errno errno}))))))
+
 (defn open-pty!
   "Open a pseudo-terminal pair. Returns {:primary-fd :secondary-fd :secondary-name}.
   The secondary name is the /dev/pts/N path; close both fds with close-pty!."
   []
-  (let [primary (c-posix-openpt (bit-or O-RDWR O-NOCTTY))]
-    (when (neg? primary)
-      (throw (ex-info "posix_openpt failed" {:errno (ffi/errno)})))
+  (let [primary (openpt!)]
     (try
       (when-not (zero? (c-grantpt primary))
         (throw (ex-info "grantpt failed" {:errno (ffi/errno)})))
