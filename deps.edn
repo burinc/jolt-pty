@@ -1,3 +1,10 @@
 {
  :jolt/min-version "0.8.34"
- :paths ["src"]}
+ :paths ["src"]
+ :aliases
+ {;; jolt -M:test runs every test/jolt/*_test.clj
+  :test {:extra-paths ["test"]
+         :main-opts ["-m" "jolt.test-runner"]}}
+ :tasks
+ {test {:doc "Runs every test file, or those whose names contain the words given"
+        :task (apply shell "jolt" "-M:test" *command-line-args*)}}}
