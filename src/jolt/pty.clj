@@ -213,35 +213,147 @@
   (let [{:keys [rows cols]} (or (get-winsize 0) {:rows 24 :cols 80})]
     (set-winsize! primary-fd rows cols)))
 
-;; macOS ships no setsid binary, so call setsid() through the system perl
-;; there. Opening the secondary afterwards makes it the controlling terminal on
-;; both platforms. Apple has said bundled scripting runtimes may be removed, so
-;; a missing perl gets a clear error.
-(def ^:private macos-perl "/usr/bin/perl")
+;; -- spawn -------------------------------------------------------------------
+;; The child has to lead a new session, so that opening the secondary makes it
+;; the controlling terminal. ProcessBuilder, and babashka.process over it, can't
+;; ask for one. Linux has the setsid binary for that. macOS doesn't ship it, but
+;; its posix_spawn takes POSIX_SPAWN_SETSID, so the child is started through
+;; that and wrapped in a Process.
+(ffi/defcfn c-posix-spawn "posix_spawn"
+  [:pointer :string :pointer :pointer :pointer :pointer] :int)
+(ffi/defcfn c-attr-init "posix_spawnattr_init" [:pointer] :int)
+(ffi/defcfn c-attr-setflags "posix_spawnattr_setflags" [:pointer :short] :int)
+(ffi/defcfn c-attr-setsigdefault "posix_spawnattr_setsigdefault" [:pointer :pointer] :int)
+(ffi/defcfn c-attr-setsigmask "posix_spawnattr_setsigmask" [:pointer :pointer] :int)
+(ffi/defcfn c-attr-destroy "posix_spawnattr_destroy" [:pointer] :int)
+(ffi/defcfn c-actions-init "posix_spawn_file_actions_init" [:pointer] :int)
+(ffi/defcfn c-actions-addopen "posix_spawn_file_actions_addopen"
+  [:pointer :int :string :int :int] :int)
+(ffi/defcfn c-actions-destroy "posix_spawn_file_actions_destroy" [:pointer] :int)
+(ffi/defcfn c-waitpid "waitpid" [:int :pointer :int] :int
+  {:blocking true :capture-native-error true})
+(ffi/defcfn c-kill "kill" [:int :int] :int)
 
-(defn- setsid-argv []
-  (if macos?
-    (do (when-not (.canExecute (java.io.File. macos-perl))
-          (throw (ex-info (str "spawn-secondary! needs " macos-perl
-                               " on macOS to call setsid(), and it is missing")
-                          {:perl macos-perl})))
-        [macos-perl "-MPOSIX" "-e"
-         "POSIX::setsid() > 0 or die \"setsid: $!\\n\"; exec { $ARGV[0] } @ARGV or die \"exec $ARGV[0]: $!\\n\""])
-    ["setsid"]))
+;; Darwin's <sys/spawn.h> and <sys/signal.h>. CLOEXEC_DEFAULT keeps every fd of
+;; ours out of the child but the ones a file action opens.
+(def ^:private ^:const SPAWN-FLAGS
+  (bit-or 0x0004     ; POSIX_SPAWN_SETSIGDEF
+          0x0008     ; POSIX_SPAWN_SETSIGMASK
+          0x0400     ; POSIX_SPAWN_SETSID
+          0x4000))   ; POSIX_SPAWN_CLOEXEC_DEFAULT
+(def ^:private ^:const SIGPIPE-SET (bit-shift-left 1 12))
+(def ^:private ^:const EINTR 4)
+(def ^:private ^:const SIGKILL 9)
+(def ^:private ^:const SIGTERM 15)
+
+(defn- string-array
+  "A NULL-terminated char*[] of strs, owned by arena."
+  [arena strs]
+  (let [size (ffi/sizeof :pointer)
+        p (ffi/alloc arena (* size (inc (count strs))))]
+    (dorun (map-indexed #(ffi/write p :pointer (ffi/string->ptr arena %2) (* size %1)) strs))
+    p))
+
+(defn- check-spawn! [call rc]
+  (when-not (zero? rc)
+    (throw (ex-info (str call " failed") {:errno rc}))))
+
+(defn- posix-spawn-session!
+  "Start argv, whose first element is an absolute path, as the leader of a new
+  session with stdio on /dev/null. macOS only. Returns the pid."
+  [argv]
+  (with-open [arena (ffi/confined-arena)]
+    (let [attr (ffi/alloc arena :pointer)      ; both are one pointer on Darwin
+          actions (ffi/alloc arena :pointer)
+          sigset (ffi/alloc arena :uint)
+          pid (ffi/alloc arena :int)
+          ;; JOLT_PWD is a message to this process, and ProcessBuilder drops it too
+          env (map (fn [[k v]] (str k "=" v)) (dissoc (into {} (System/getenv)) "JOLT_PWD"))]
+      (check-spawn! "posix_spawnattr_init" (c-attr-init attr))
+      (try
+        (check-spawn! "posix_spawn_file_actions_init" (c-actions-init actions))
+        (try
+          ;; an empty mask, and SIGPIPE back to its default: jolt blocks and
+          ;; ignores signals that a child would otherwise inherit
+          (check-spawn! "posix_spawnattr_setsigmask" (c-attr-setsigmask attr sigset))
+          (ffi/write sigset :uint SIGPIPE-SET)
+          (check-spawn! "posix_spawnattr_setsigdefault" (c-attr-setsigdefault attr sigset))
+          (check-spawn! "posix_spawnattr_setflags" (c-attr-setflags attr SPAWN-FLAGS))
+          (doseq [fd [0 1 2]]
+            (check-spawn! "posix_spawn_file_actions_addopen"
+                          (c-actions-addopen actions fd "/dev/null" O-RDWR 0)))
+          (check-spawn! "posix_spawn"
+                        (c-posix-spawn pid (first argv) actions attr
+                                       (string-array arena argv) (string-array arena env)))
+          (ffi/read pid :int)
+          (finally (c-actions-destroy actions)))
+        (finally (c-attr-destroy attr))))))
+
+(defn- wait-exit
+  "Block until pid exits and reap it. Returns its exit status, 128 + n for a
+  child that signal n killed, or -1 if something else reaped it first."
+  [pid]
+  (with-open [arena (ffi/confined-arena)]
+    (let [status (ffi/alloc arena :int)]
+      (loop []
+        (let [[rc errno] (c-waitpid pid status 0)]
+          (cond
+            (= rc pid) (let [st (ffi/read status :int)
+                             sig (bit-and st 0x7f)]
+                         (if (zero? sig)
+                           (bit-and (bit-shift-right st 8) 0xff)
+                           (+ 128 sig)))
+            (= errno EINTR) (recur)
+            :else -1))))))
+
+(defn- pid->process
+  "A java.lang.Process over a child of ours. Its streams are empty, since the
+  child's stdio is on the pty."
+  [pid]
+  (let [status (promise)
+        exited (java.util.concurrent.CompletableFuture.)
+        signal! (fn [sig] (when-not (realized? status) (c-kill pid sig)))
+        no-input (java.io.ByteArrayInputStream. (byte-array 0))
+        process (proxy [java.lang.Process] []
+                  (waitFor
+                    ([] @status)
+                    ([n unit] (not= ::timeout (deref status (.toMillis unit n) ::timeout))))
+                  (exitValue []
+                    (if (realized? status)
+                      @status
+                      (throw (IllegalThreadStateException. "process has not exited"))))
+                  (isAlive [] (not (realized? status)))
+                  (pid [] pid)
+                  (toHandle [] (.get (java.lang.ProcessHandle/of pid)))
+                  (onExit [] exited)
+                  (supportsNormalTermination [] true)
+                  (destroy [] (signal! SIGTERM) nil)
+                  (destroyForcibly [] (signal! SIGKILL) this)
+                  (getInputStream [] no-input)
+                  (getErrorStream [] no-input)
+                  (getOutputStream [] (java.io.ByteArrayOutputStream.)))]
+    ;; A thread of its own reaps the child whether or not anyone waits for it.
+    ;; It's a daemon so a child that's still running doesn't keep jolt alive.
+    (doto (Thread. (fn []
+                     (deliver status (wait-exit pid))
+                     (.complete exited process)))
+      (.setDaemon true)
+      (.start))
+    process))
 
 (defn spawn-secondary!
   "Spawn argv with stdin/stdout/stderr attached to the pty secondary, as a
-  session leader (setsid) so the secondary becomes its controlling terminal.
-  Returns the Process. Pair with relay!. On macOS, which has no setsid binary,
-  it needs /usr/bin/perl and throws ex-info if that is missing."
+  session leader so the secondary becomes its controlling terminal. Returns the
+  Process. Pair with relay!."
   [pty argv]
   (let [name (:secondary-name pty)
         ;; open the secondary once, read-write, as a login shell's fds are:
         ;; programs like tmux write to fd 0
         wrapper (str "exec \"$@\" 0<>" name " 1>&0 2>&0")
-        args (concat (setsid-argv) ["sh" "-c" wrapper "sh"] (map str argv))
-        pb (ProcessBuilder. (into-array String args))]
-    (.start pb)))
+        args (concat ["-c" wrapper "sh"] (map str argv))]
+    (if macos?
+      (pid->process (posix-spawn-session! (cons "/bin/sh" args)))
+      (.start (ProcessBuilder. (into-array String (concat ["setsid" "sh"] args)))))))
 
 (defn- relay-read-loop! [fd out]
   (try
