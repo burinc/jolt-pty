@@ -14,7 +14,7 @@
 (ffi/defcfn c-posix-openpt "posix_openpt" [:int] :int)
 (ffi/defcfn c-grantpt "grantpt" [:int] :int)
 (ffi/defcfn c-unlockpt "unlockpt" [:int] :int)
-(ffi/defcfn c-ptsname "ptsname" [:int] :pointer)
+(ffi/defcfn c-ptsname-r "ptsname_r" [:int :pointer :size_t] :int)
 (ffi/defcfn c-open "open" [:string :int :&] :int)
 (ffi/defcfn c-close "close" [:int] :int)
 (ffi/defcfn c-dup "dup" [:int] :int)
@@ -158,6 +158,21 @@
                                                              (recur (dec retries)))
         :else (throw (ex-info "posix_openpt failed" {:errno errno}))))))
 
+;; On Linux ptsname answers in one buffer the whole process shares, so a thread
+;; could read the name of another thread's pty. ptsname_r fills our own.
+(def ^:private ^:const ptsname-bytes 128)
+
+(defn- secondary-name
+  "The /dev path of the secondary end of primary."
+  [primary]
+  (with-open [arena (ffi/confined-arena)]
+    (let [buf (ffi/alloc arena ptsname-bytes)
+          rc (c-ptsname-r primary buf ptsname-bytes)]
+      (when-not (zero? rc)
+        ;; Linux returns the error number, macOS returns -1 and sets errno
+        (throw (ex-info "ptsname_r failed" {:errno (if (pos? rc) rc (ffi/errno))})))
+      (ffi/ptr->string buf))))
+
 (defn open-pty!
   "Open a pseudo-terminal pair. Returns {:primary-fd :secondary-fd :secondary-name}.
   The secondary name is the /dev/pts/N path; close both fds with close-pty!."
@@ -168,13 +183,11 @@
         (throw (ex-info "grantpt failed" {:errno (ffi/errno)})))
       (when-not (zero? (c-unlockpt primary))
         (throw (ex-info "unlockpt failed" {:errno (ffi/errno)})))
-      (let [secondary-name (ffi/ptr->string (c-ptsname primary))]
-        (when-not secondary-name
-          (throw (ex-info "ptsname returned NULL" {})))
-        (let [secondary (c-open secondary-name (bit-or O-RDWR O-NOCTTY))]
-          (when (neg? secondary)
-            (throw (ex-info "open(secondary) failed" {:secondary secondary-name :errno (ffi/errno)})))
-          {:primary-fd primary :secondary-fd secondary :secondary-name secondary-name}))
+      (let [path (secondary-name primary)
+            secondary (c-open path (bit-or O-RDWR O-NOCTTY))]
+        (when (neg? secondary)
+          (throw (ex-info "open(secondary) failed" {:secondary path :errno (ffi/errno)})))
+        {:primary-fd primary :secondary-fd secondary :secondary-name path})
       (catch Throwable e
         (c-close primary)
         (throw e)))))
