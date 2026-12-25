@@ -16,12 +16,9 @@ relay that copies stdio to and from the pty.
 Nothing to compile. Run the suite:
 
 ```sh
-jolt run test/jolt/pty_test.clj
-jolt run test/jolt/pty_relay_test.clj
-jolt run test/jolt/pty_winsize_test.clj
-timeout 60 jolt run test/jolt/pty_gc_test.clj   # a hang here is the failure
-jolt run test/jolt/pty_spawn_test.clj
-jolt run test/jolt/pty_stdin_test.clj
+jolt test                            # every test file
+jolt test winsize                    # only the files whose names contain a word
+jolt run test/jolt/pty_test.clj      # one file on its own
 ```
 
 ## Usage
